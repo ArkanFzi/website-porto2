@@ -145,7 +145,7 @@ website-porto2/
 │   └── next.config.ts      # rewrite /api/* -> backend, dibaca BACKEND_URL
 ├── tools/
 │   ├── ci/                 # api-contract-check.mjs + api-baseline.json (ratchet kontrak API)
-│   └── deploy/             # cloudrun.sh (penyaluran traffic Cloud Run)
+│   └── deploy/             # oci-deploy.sh (checkout + build + migrasi + ganti container di OCI)
 ├── docs/
 │   └── verify/
 │       └── browser-probe.mjs  # ukur APA YANG DIRENDER (TODO §9.7); mock di sisi klien

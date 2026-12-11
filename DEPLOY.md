@@ -1,5 +1,22 @@
 # Jalur Deploy
 
+> **Sejak 11 Des 2026 produksi berjalan di VM OCI, bukan Cloud Run.** Project GCP
+> `config-agentic-ubuntu` dihapus, jadi tidak ada lagi Artifact Registry, Cloud SQL, WIF, maupun
+> `gcloud run`. Yang menggantikannya: `deploy.yml` checkout commit di host lewat SSH lalu
+> membangun image di sana (`tools/deploy/oci-deploy.sh`, container di balik Cloudflare Tunnel),
+> dan `watch.yml` tidak lagi memegang kredensial cloud apa pun — semua vonisnya diambil dari
+> domain publik. Jalur baru itu bisa dijalankan tangan:
+>
+> ```bash
+> ssh -i ~/.ssh/id_ed25519_oci ubuntu@213.35.96.242 \
+>   'sudo -n -u arkan bash -s -- <sha-commit>' < tools/deploy/oci-deploy.sh
+> ```
+>
+> **Sisa dokumen di bawah ini adalah arsip era Cloud Run.** Isinya masih benar sebagai catatan
+> sejarah (alasan di balik gerbang CI, rollback berbasis traffic, `cloudrun.sh`), tetapi jangan
+> dipakai sebagai panduan operasi: langkah-langkah `gcloud`/WIF di dalamnya sudah tidak ada lagi.
+> Bagian yang tetap berlaku hari ini: gerbang CI, proteksi `main`, dan larangan push langsung.
+
 **GitHub Actions adalah satu-satunya jalur deploy** ke Cloud Run untuk `portfolio-be` dan
 `portfolio-fe` di project `config-agentic-ubuntu` (region `us-central1`). Ada tiga workflow, dan
 masing-masing membuktikan hal yang berbeda:

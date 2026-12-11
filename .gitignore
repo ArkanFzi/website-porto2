@@ -7,6 +7,10 @@
 *.DS_Store
 *.env
 .env.local
+# .env.prod hidup di host OCI (berisi DB_PASSWORD/JWT_SECRET/ADMIN_PASS) dan TIDAK
+# boleh pernah masuk repo. Diabaikan eksplisit karena pola `.env` di atas hanya
+# cocok untuk nama persis itu, dan repo ini publik.
+.env.prod
 .vscode/
 .worktrees/
 

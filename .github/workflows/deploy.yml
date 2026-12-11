@@ -1,16 +1,26 @@
-name: Deploy to Cloud Run
+name: Deploy to OCI
 
-# Satu-satunya jalur ke produksi. Job `test` yang lama DIHAPUS dari workflow ini: gerbang yang
-# sebenarnya (go / web / api, termasuk tripwire kontrak dan tes DB nyata) tinggal di ci.yml, dan
-# memelihara salinan yang lebih lemah di sini persis sebabnya run #14 hijau sementara situs cacat.
-# Yang dibuktikan di workflow ini adalah artefak yang benar-benar di-serve: verifikasi pasca-deploy
-# dengan isi respons (E6), bukan `curl -f` yang lolos walau backend mengembalikan `null`.
+# Satu-satunya jalur ke produksi. Sejak 11 Des 2026 produksi berjalan di VM OCI
+# (container Docker di balik Cloudflare Tunnel), bukan Cloud Run. Karena itu yang
+# dibuktikan di sini berbeda dari era GCP: tidak ada "revisi mana yang melayani
+# traffic" — ada commit mana yang di-checkout di host, dan `git rev-parse HEAD` di
+# sana adalah jawabannya (langkah verifikasi memeriksa tepat itu).
+#
+# Job `test` tetap TIDAK ada di sini: gerbang sebenarnya (go / web / api, termasuk
+# tripwire kontrak dan tes DB nyata) tinggal di ci.yml, dan langkah pertama di bawah
+# menunggu run itu hijau untuk SHA yang sama. Menyalin gerbang yang lebih lemah ke
+# sini pernah membuat run hijau sementara situs cacat.
+#
+# Rollback tidak instan seperti `gcloud run services update-traffic`: image tidak
+# disimpan di registry, jadi kembali ke commit sebelumnya = bangun ulang commit itu.
+# Layer yang tidak berubah tetap ter-cache, sehingga umumnya jauh lebih cepat
+# daripada build pertama. Itu keterbatasan yang dipilih sadar, bukan yang terlupa.
 
 on:
   push:
     branches: [main]
-    # Merge dokumen tidak boleh membangun ulang dan mengganti produksi (E7). Tidak boleh ditambah
-    # ke ci.yml — di sana check-nya dibutuhkan untuk merge.
+    # Merge dokumen tidak boleh mengganti produksi (E7). Tidak boleh ditambah ke
+    # ci.yml — di sana check-nya dibutuhkan untuk merge.
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -18,37 +28,26 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  # Dibaca oleh gerbang CI di bawah: tanpa ini `permissions:` yang eksplisit membuat
-  # scope actions jadi `none` dan API run-list menolak token workflow.
+  # Dibaca oleh gerbang CI di bawah: tanpa ini `permissions:` yang eksplisit
+  # membuat scope actions jadi `none` dan API run-list menolak token workflow.
   actions: read
 
 env:
-  PROJECT_ID: config-agentic-ubuntu
-  REGION: us-central1
-  AR_REPO: portfolio-app
-  AR_REGISTRY: us-central1-docker.pkg.dev
-  SERVICE_ACCOUNT: github-cd@config-agentic-ubuntu.iam.gserviceaccount.com
-  # SA yang memproses request produksi. Dibuat least-privilege (F4) lalu dipakai di sini (F5),
-  # supaya `roles/editor` se-proyek pada default compute SA bisa dicabut (F6). Reader AR-nya
-  # dipasang di level repo portfolio-app, logWriter/metricWriter di level projek, secretAccessor
-  # per-secret pada 7 secret portfolio-* — tidak ada lagi editor kebetulan di dalam runtime.
-  RUNTIME_SA: portfolio-runtime@config-agentic-ubuntu.iam.gserviceaccount.com
-  WIF_PROVIDER: projects/486641216758/locations/global/workloadIdentityPools/github-pool/providers/github-provider
-  VPC_CONNECTOR: portfolio-connector
-  BE_SERVICE: portfolio-be
-  FE_SERVICE: portfolio-fe
+  # Dijalankan sebagai `ubuntu` (satu-satunya akun login di image OCI), lalu script
+  # dijalankan sebagai `arkan` lewat `sudo -n` — pemilik repo, anggota grup docker,
+  # yang punya /home/arkan dan .env.prod. Tidak ada file yang jadi milik root.
+  OCI_HOST: "213.35.96.242"
+  OCI_USER: ubuntu
+  DOMAIN: https://arkfazone-portofolio.elarisnoir.my.id
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    # 45 menit, bukan 30: gerbang CI di bawah boleh menunggu sampai 18 menit, dan sisa
-    # workflow (dua build image + dua deploy + verifikasi) tidak boleh dipangkas supaya
-    # tempatnya terpakai untuk menunggu.
+    # 45 menit: gerbang CI boleh menunggu sampai 18 menit, build frontend dari nol
+    # (npm ci + next build) di 4 vCPU terukur di bawah 10 menit, sisanya verifikasi.
     timeout-minutes: 45
-    # Concurrency per-job, bukan per-workflow, dan cancel-in-progress: false (E4). Run #13 pernah
-    # dibatalkan tepat di batas deploy dan meninggalkan revisi setengah jalan. Deploy tidak boleh
-    # bisa dibunuh; push baru cukup mengantri.
+    # cancel-in-progress: false — deploy tidak boleh bisa dibunuh di tengah; push
+    # baru cukup mengantri. Revisi setengah jalan pernah meninggalkan layanan rusak.
     concurrency:
       group: deploy-production-main
       cancel-in-progress: false
@@ -57,30 +56,26 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.3
 
       - name: Gerbang CI — tunggu ci.yml pada SHA yang sama
-        # ci.yml juga memicu pada push:main, jadi run yang ditunggu di sini adalah run yang
-        # mewakili commit yang persis sama dengan yang akan naik. Tanpa langkah ini, deploy
-        # bisa menyelesaikan build+push sementara job go/web/api masih berjalan — dan satu
-        # langkah yang merah di CI tidak pernah menghentikan produksi.
+        # ci.yml juga memicu pada push:main, jadi run yang ditunggu di sini mewakili
+        # commit yang persis sama dengan yang akan naik. Tanpa langkah ini, deploy
+        # bisa selesai sementara job go/web/api masih berjalan — dan satu langkah
+        # merah di CI tidak pernah menghentikan produksi.
         #
-        # workflow_dispatch sengaja tidak menunggu: operator yang mem-deploy ulang SHA lama
-        # tahu bahwa check CI-nya mungkin sudah kedaluwarsa atau tidak ada, dan dia yang
-        # memutuskan.
+        # workflow_dispatch sengaja tidak menunggu: operator yang mem-deploy ulang
+        # SHA lama tahu check CI-nya mungkin kedaluwarsa, dan dia yang memutuskan.
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHA: ${{ github.sha }}
         run: |
           ambil_run() {
-            # Pemisah `|`, bukan tab: output gh api --jq bisa tercetak dengan tanda kutip
-            # di sekelilingnya, dan tab yang lolos sebagai literal "\t" akan membuat
-            # pemotongan field salah tanpa suara.
             gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=100" \
               --jq '[.workflow_runs[] | select(.head_sha == env.SHA)] | sort_by(.created_at) | last
                     | "\(.status // "tiada")|\(.conclusion // "-")|\(.html_url // "-")"' | tr -d '"'
           }
 
-          batas_tunggu=$(( $(date +%s) + 1080 ))   # 18 menit: ci.yml paling lambat ada di kisaran ini
-          batas_daftar=$(( $(date +%s) + 180 ))    # setelah ini, "run tidak pernah terdaftar" adalah kegagalan
+          batas_tunggu=$(( $(date +%s) + 1080 ))   # 18 menit
+          batas_daftar=$(( $(date +%s) + 180 ))    # setelah ini, "run tidak terdaftar" = gagal
           while :; do
             baris=$(ambil_run) || baris=""
             status=$(printf '%s' "$baris" | cut -d'|' -f1)
@@ -111,253 +106,129 @@ jobs:
             echo "CI masih $status ($kesimpulan), tunggu…"; sleep 20
           done
 
-      - name: Authenticate to Google Cloud via WIF
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          workload_identity_provider: ${{ env.WIF_PROVIDER }}
-          service_account: ${{ env.SERVICE_ACCOUNT }}
-          token_format: access_token
-
-      - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker $AR_REGISTRY --quiet
-
-      - name: Catat revisi siap sebagai titik rollback
-        id: prev
+      # Kunci dibaca dari secret, tidak pernah ditulis ke repo. Kalau secret-nya belum
+      # ada, langkah ini MERAH dan menyebutkan namanya — bukan hijau yang diam-diam
+      # tidak men-deploy apa pun.
+      - name: Siapkan kunci SSH
+        env:
+          # Lewat env, bukan disisipkan ke dalam tanda kutip di shell: kunci privat itu
+          # multi-baris, dan interpolasi langsung ke `run:` membuat batas kutipnya rapuh.
+          OCI_SSH_KEY: ${{ secrets.OCI_SSH_KEY }}
         run: |
-          # Titik rollback = revisi yang SEDANG melayani request, bukan latestReadyRevisionName:
-          # nama terakhir itu bisa tertinggal dari reality (run #16: 00012 dibuat, traffic 00011).
-          serving_rev() {
-            local svc=$1 alloc n
-            alloc=$(tools/deploy/cloudrun.sh serving "$svc")
-            n=$(printf '%s\n' "$alloc" | sed '/^$/d' | wc -l)
-            if [ "$n" != "1" ]; then
-              echo "$svc punya $n alokasi traffic; workflow ini mengasumsikan satu target 100%:" >&2
-              printf '%s\n' "$alloc" >&2
-              return 1
-            fi
-            case "$alloc" in
-              *=100) printf '%s\n' "${alloc%%=*}" ;;
-              *) echo "$svc alokasinya bukan 100%: $alloc" >&2; return 1 ;;
-            esac
-          }
-          be_rev=$(serving_rev "$BE_SERVICE") || exit 1
-          fe_rev=$(serving_rev "$FE_SERVICE") || exit 1
-          if [ -z "$be_rev" ] || [ -z "$fe_rev" ]; then
-            echo "Tidak ada revisi yang melayani traffic (be='$be_rev' fe='$fe_rev') — rollback tidak mungkin, batalkan deploy."
+          if [ -z "$OCI_SSH_KEY" ]; then
+            echo "::error::secret OCI_SSH_KEY kosong — deploy tidak dijalankan."
+            echo "Buat pasangan kunci: ssh-keygen -t ed25519 -C deploy-oci -f ~/.ssh/id_ed25519_oci_deploy"
+            echo "Lalu: 1) tambahkan isi .pub ke ~/.ssh/authorized_keys milik user $OCI_USER di $OCI_HOST,"
+            echo "      2) simpan isi kunci privat sebagai secret repo bernama OCI_SSH_KEY."
             exit 1
           fi
-          echo "Titik rollback: $BE_SERVICE=$be_rev  $FE_SERVICE=$fe_rev"
-          echo "be_rev=$be_rev" >> "$GITHUB_OUTPUT"
-          echo "fe_rev=$fe_rev" >> "$GITHUB_OUTPUT"
+          umask 077
+          printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/id_oci_deploy
+          chmod 600 ~/.ssh/id_oci_deploy
+          # TOFU: sidik jari host dicatat pada percobaan pertama. Cukup untuk satu host
+          # yang dipegang sendiri; kalau host pernah dibangun ulang, hapus barisnya dari
+          # ~/.ssh/known_hosts runner tidak mungkin (runner selalu bersih), jadi
+          # accept-new dipakai eksplisit, bukan StrictHostKeyChecking=no yang buta total.
+          ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" 'echo "ssh ok: $(hostname)"'
 
-      - name: Build dan push image backend
-        id: be_push
+      - name: Deploy ke OCI
+        id: deploy
+        # Script yang sama yang bisa dijalankan tangan dari laptop, dikirim lewat stdin
+        # supaya yang diuji manual dan yang dijalankan CI tidak bisa berbeda.
         run: |
-          IMG=$AR_REGISTRY/$PROJECT_ID/$AR_REPO/backend
-          docker build -t "$IMG:${{ github.sha }}" ./go-backend
-          out=$(docker push "$IMG:${{ github.sha }}" 2>&1) || { echo "$out"; exit 1; }
-          echo "$out"
-          dig=$(printf '%s\n' "$out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)
-          if [ -z "$dig" ]; then echo "digest tidak terbaca dari output docker push"; exit 1; fi
-          echo "ref=$IMG@$dig" >> "$GITHUB_OUTPUT"
-          echo "deploy -> $IMG@$dig"
+          set -o pipefail
+          ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+              "$OCI_USER@$OCI_HOST" "sudo -n -u arkan bash -s -- ${{ github.sha }}" \
+              < tools/deploy/oci-deploy.sh | tee /tmp/deploy.log
 
-      - name: Deploy backend ke Cloud Run
-        id: be_deploy
-        run: |
-          gcloud run deploy "$BE_SERVICE" \
-            --image "${{ steps.be_push.outputs.ref }}" \
-            --platform managed \
-            --project "$PROJECT_ID" \
-            --region "$REGION" \
-            --service-account "$RUNTIME_SA" \
-            --vpc-connector "$VPC_CONNECTOR" \
-            --vpc-egress all-traffic \
-            --allow-unauthenticated \
-            --port 8080 \
-            --set-env-vars ADMIN_USER=arkfazone-admin \
-            --set-secrets DATABASE_URL=portfolio-database-url:latest,JWT_SECRET=portfolio-jwt-secret:latest,ADMIN_PASS=portfolio-admin-pass:latest,ADMIN_EMAIL=portfolio-admin-email:latest,CORS_ORIGINS=portfolio-cors-origins:latest,EMAIL_USER=portfolio-email-user:latest,EMAIL_PASS=portfolio-email-pass:latest
-          rev=$(tools/deploy/cloudrun.sh allocate "$BE_SERVICE")
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-          echo "$BE_SERVICE melayani traffic sebagai $rev"
-
-      - name: Ambil URL backend
-        id: be_url
-        run: |
-          URL=$(gcloud run services describe "$BE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(status.url)')
-          echo "url=$URL" >> "$GITHUB_OUTPUT"
-          echo "backend: $URL"
-
-      - name: Build dan push image frontend
-        id: fe_push
-        run: |
-          IMG=$AR_REGISTRY/$PROJECT_ID/$AR_REPO/frontend
-          docker build --build-arg BACKEND_URL="${{ steps.be_url.outputs.url }}" \
-            --build-arg APP_COMMIT="${{ github.sha }}" \
-            -t "$IMG:${{ github.sha }}" ./nextjs-frontend
-          out=$(docker push "$IMG:${{ github.sha }}" 2>&1) || { echo "$out"; exit 1; }
-          echo "$out"
-          dig=$(printf '%s\n' "$out" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | head -1)
-          if [ -z "$dig" ]; then echo "digest tidak terbaca dari output docker push"; exit 1; fi
-          echo "ref=$IMG@$dig" >> "$GITHUB_OUTPUT"
-          echo "deploy -> $IMG@$dig"
-
-      - name: Deploy frontend ke Cloud Run
-        id: fe_deploy
-        run: |
-          gcloud run deploy "$FE_SERVICE" \
-            --image "${{ steps.fe_push.outputs.ref }}" \
-            --platform managed \
-            --project "$PROJECT_ID" \
-            --region "$REGION" \
-            --service-account "$RUNTIME_SA" \
-            --allow-unauthenticated \
-            --port 3000 \
-            --memory 1Gi \
-            --set-env-vars BACKEND_URL="${{ steps.be_url.outputs.url }}"
-          rev=$(tools/deploy/cloudrun.sh allocate "$FE_SERVICE")
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-          echo "$FE_SERVICE melayani traffic sebagai $rev"
-
-      - name: Ringkas URL layanan
-        run: |
-          FE=$(gcloud run services describe "$FE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(status.url)')
-          echo "Frontend: $FE"
-          echo "Backend:  ${{ steps.be_url.outputs.url }}"
+          prev=$(sed -n 's/^ROLLBACK_SHA=//p' /tmp/deploy.log | tail -1)
+          echo "prev=$prev" >> "$GITHUB_OUTPUT"
+          echo "titik rollback: ${prev:-tidak terbaca}"
 
       - name: Verifikasi pasca-deploy
         id: verify
         run: |
-          BE="${{ steps.be_url.outputs.url }}"
-          FE=$(gcloud run services describe "$FE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(status.url)')
+          set -euo pipefail
 
-          # 0. Pastikan yang di-probe di bawah memang artefak run ini. Tanpa langkah ini, hijau
-          #    bisa berarti "revisi lama masih serve" — kegagalan yang ditemukan di run #16.
-          be_serving=$(tools/deploy/cloudrun.sh serving "$BE_SERVICE")
-          fe_serving=$(tools/deploy/cloudrun.sh serving "$FE_SERVICE")
-          echo "$BE_SERVICE traffic: $be_serving"
-          echo "$FE_SERVICE traffic: $fe_serving"
-          [ "$be_serving" = "${{ steps.be_deploy.outputs.rev }}=100" ] || {
-            echo "backend tidak melayani revisi hasil run ini"; exit 1; }
-          [ "$fe_serving" = "${{ steps.fe_deploy.outputs.rev }}=100" ] || {
-            echo "frontend tidak melayani revisi hasil run ini"; exit 1; }
+          # 0. Host benar-benar menjalankan commit yang diminta. Ini pengganti cek
+          #    "revisi mana yang melayani traffic" dari era Cloud Run, dan satu-satunya
+          #    jawaban yang jujur: tidak ada registry yang bisa dibaca dari luar.
+          served=$(ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" \
+            "sudo -n -u arkan git -C /home/arkan/website-porto2 rev-parse HEAD")
+          echo "commit di host: $served (diminta: ${{ github.sha }})"
+          [ "$served" = "${{ github.sha }}" ] || { echo "host tidak di commit yang diminta"; exit 1; }
 
-          # 0b. Yang melayani request harus SA least-privilege ini. Kalau field itu diam-diam
-          #     kembali ke default compute SA, deploy tetap "berhasil" tapi F6 jadi berbahaya:
-          #     editor dicabut, service yang ternyata masih butuh editor langsung mati.
-          for svc in "$BE_SERVICE" "$FE_SERVICE"; do
-            sa=$(gcloud run services describe "$svc" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-              --format='value(spec.template.spec.serviceAccountName)')
-            echo "$svc serviceAccountName=$sa"
-            [ "$sa" = "$RUNTIME_SA" ] || {
-              echo "$svc tidak berjalan di $RUNTIME_SA (dapat: ${sa:-kosong})"; exit 1; }
-          done
-
-          # 0c. Connector harus masih terpasang di backend — ini yang membawa DB private IP.
-          conn=$(gcloud run services describe "$BE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(spec.template.metadata.annotations."run.googleapis.com/vpc-access-connector")')
-          echo "$BE_SERVICE vpc-access-connector=$conn"
-          [ "$conn" = "$VPC_CONNECTOR" ] || {
-            echo "connector backend hilang/berubah: '$conn' (diharapkan '$VPC_CONNECTOR')"; exit 1; }
-
-          # 1. DB benar-benar terpasang. Ini yang tidak bisa dibuktikan smoke test lama.
-          health=$(curl -fsS --max-time 30 "$BE/api/health")
-          echo "backend /api/health => $health"
+          # 1. DB benar-benar terpasang.
+          health=$(curl -fsS --max-time 30 "$DOMAIN/api/health")
+          echo "health => $health"
           echo "$health" | jq -e '.status=="ok" and .db=="ok"' > /dev/null
 
-          # 2. Bentuk payload: array berisi objek. main.go mengabaikan error gorm, jadi 200 + null
-          #    adalah kegagalan yang nyata, bukan success.
-          curl -fsS --max-time 30 "$BE/api/certificates" -o /tmp/certs.json
+          # 2. Bentuk payload: array berisi objek. main.go mengabaikan error gorm, jadi
+          #    200 + null adalah kegagalan nyata, bukan success.
+          curl -fsS --max-time 30 "$DOMAIN/api/certificates" -o /tmp/certs.json
           jq -e 'type=="array" and length>0
                  and (.[0] | has("id") and has("title") and has("issuer") and has("date"))' /tmp/certs.json > /dev/null
-          echo "backend /api/certificates => $(jq 'length' /tmp/certs.json) baris"
+          echo "certificates => $(jq 'length' /tmp/certs.json) baris"
 
-          curl -fsS --max-time 30 "$BE/api/experience" -o /tmp/exp.json
+          curl -fsS --max-time 30 "$DOMAIN/api/experience" -o /tmp/exp.json
           jq -e 'type=="array" and length>0
                  and (.[0] | has("id") and has("role") and has("company") and has("period"))' /tmp/exp.json > /dev/null
-          echo "backend /api/experience => $(jq 'length' /tmp/exp.json) baris"
+          echo "experience => $(jq 'length' /tmp/exp.json) baris"
 
-          # 3. Frontend menyajikan halaman, bukan error page Next.js.
-          curl -fsS --max-time 60 -H 'Accept: text/html' "$FE/" -o /tmp/fe.html
+          # 3. Halaman utama utuh, bukan error page Next.js.
+          curl -fsS --max-time 60 -H 'Accept: text/html' "$DOMAIN/" -o /tmp/fe.html
           bytes=$(wc -c < /tmp/fe.html)
           echo "frontend / => $bytes byte"
-          if [ "$bytes" -lt 5000 ]; then
-            echo "frontend / terlalu kecil untuk jadi landing page utuh"; exit 1
-          fi
-          if grep -qi 'Application error' /tmp/fe.html; then
-            echo "frontend / menampilkan Next.js error page"; exit 1
-          fi
+          [ "$bytes" -ge 5000 ] || { echo "terlalu kecil untuk landing page utuh"; exit 1; }
+          ! grep -qi 'Application error' /tmp/fe.html || { echo "Next.js error page"; exit 1; }
 
-          # 4. Rantai rewrite fe -> be hidup (dan domain publik ikut terbukti lewat jalur yang sama).
-          curl -fsS --max-time 30 "$FE/api/health" | jq -e '.status=="ok" and .db=="ok"' > /dev/null
-          echo "frontend /api/health => terproxy ke backend"
-          proxied=$(curl -fsS --max-time 30 "$FE/api/certificates" | jq 'type=="array" and length>0')
-          echo "frontend /api/certificates => array berisi data: $proxied"
+          # 4. Rantai rewrite fe -> be hidup lewat domain publik.
+          curl -fsS --max-time 30 "$DOMAIN/api/health" | jq -e '.status=="ok" and .db=="ok"' > /dev/null
+          proxied=$(curl -fsS --max-time 30 "$DOMAIN/api/certificates" | jq 'type=="array" and length>0')
+          echo "rewrite /api/certificates => array berisi data: $proxied"
           [ "$proxied" = "true" ]
 
-          # 5. Jalur PDF (Puppeteer) hidup dan menghasilkan dokumen nyata.
-          # Satu percobaan ulang, dan hanya di langkah ini. Yang diuji di sini adalah "artefak
-          # ini mampu menghasilkan PDF", bukan "boot pertama harus menang": revisi baru mulai
-          # dari nol (min-instances kosong, maxScale 3) dan Chromium harus boot di window itu.
-          # Terukur 2026-10-12 16:03 UTC, fe-00049 pulang 500 karena boot itu dan deploy #48
-          # di-rollback — padahal yang diubah cuma dependensi Go. Yang tetap merah: PDF rusak,
-          # dan kegagalan yang berulang, karena percobaan kedua memakai curl yang sama.
-          if ! curl -fsS --max-time 120 "$FE/api/cv" -o /tmp/cv.pdf; then
-            echo "/api/cv percobaan 1 gagal — kemungkinan Chromium belum sempat boot, coba sekali lagi"
-            curl -fsS --max-time 120 "$FE/api/cv" -o /tmp/cv.pdf
+          # 5. Jalur PDF (Chromium di dalam image) hidup dan menghasilkan dokumen nyata.
+          if ! curl -fsS --max-time 120 "$DOMAIN/api/cv" -o /tmp/cv.pdf; then
+            echo "/api/cv percobaan 1 gagal — Chromium mungkin belum siap, coba sekali lagi"
+            curl -fsS --max-time 120 "$DOMAIN/api/cv" -o /tmp/cv.pdf
           fi
-          if [ "$(head -c 5 /tmp/cv.pdf)" != "%PDF-" ]; then
-            echo "/api/cv tidak mengembalikan PDF"; exit 1
-          fi
+          [ "$(head -c 5 /tmp/cv.pdf)" = "%PDF-" ] || { echo "/api/cv bukan PDF"; exit 1; }
           echo "/api/cv => $(wc -c < /tmp/cv.pdf) byte PDF"
 
-          echo "Verifikasi lulus: kedua layanan serve artefak SHA ${{ github.sha }} dengan isi yang benar."
+          echo "Verifikasi lulus: host melayani ${{ github.sha }} dengan isi yang benar."
 
-      # Rollback pakai update-traffic (bukan re-deploy): revisi sebelumnya masih ada dan sudah
-      # membawa env/secret-nya sendiri, jadi tidak ada kesempatan salah salin --set-secrets.
-      # Efek sampingnya diketahui dan sengaja: traffic lalu ter-pin ke revisi bernama, dan deploy
-      # berikutnya TIDAK otomatis ikut pindah — itu sebabnya setiap deploy di workflow ini
-      # memanggil `cloudrun.sh allocate` secara eksplisit.
-      - name: Rollback kedua service
+      # Rollback = deploy commit sebelumnya lewat script yang sama. Bukan `docker tag`
+      # balik ke image lama: checkout ulang membuat `git rev-parse HEAD` di host tetap
+      # jujur tentang apa yang melayani, dan cache build membuatnya tidak semahal build
+      # pertama. Dilewati kalau sha-nya sama (re-deploy commit yang sama).
+      - name: Rollback ke commit sebelumnya
         if: >-
-          always() && steps.prev.outcome == 'success' &&
-          (steps.verify.outcome == 'failure' || steps.be_push.outcome == 'failure' ||
-           steps.be_deploy.outcome == 'failure' || steps.fe_push.outcome == 'failure' ||
-           steps.fe_deploy.outcome == 'failure')
+          failure() && steps.deploy.outcome == 'success' &&
+          steps.deploy.outputs.prev != '' && steps.deploy.outputs.prev != github.sha
         id: rollback
         run: |
-          echo "Verifikasi/deploy gagal; kembalikan traffic ke revisi siap terakhir."
-          gcloud run services update-traffic "$BE_SERVICE" \
-            --to-revisions="${{ steps.prev.outputs.be_rev }}=100" \
-            --platform managed --project "$PROJECT_ID" --region "$REGION"
-          gcloud run services update-traffic "$FE_SERVICE" \
-            --to-revisions="${{ steps.prev.outputs.fe_rev }}=100" \
-            --platform managed --project "$PROJECT_ID" --region "$REGION"
-          echo "Traffic dikembalikan: $BE_SERVICE=${{ steps.prev.outputs.be_rev }}, $FE_SERVICE=${{ steps.prev.outputs.fe_rev }}"
+          echo "Verifikasi gagal; kembali ke ${{ steps.deploy.outputs.prev }}"
+          ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+              "$OCI_USER@$OCI_HOST" "sudo -n -u arkan bash -s -- ${{ steps.deploy.outputs.prev }}" \
+              < tools/deploy/oci-deploy.sh
 
       - name: Verifikasi pasca-rollback
         if: always() && steps.rollback.outcome == 'success'
         run: |
-          BE=$(gcloud run services describe "$BE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(status.url)')
-          FE=$(gcloud run services describe "$FE_SERVICE" --platform managed --project "$PROJECT_ID" --region "$REGION" \
-            --format='value(status.url)')
+          set -euo pipefail
+          served=$(ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" \
+            "sudo -n -u arkan git -C /home/arkan/website-porto2 rev-parse HEAD")
+          echo "commit di host: $served (diharapkan ${{ steps.deploy.outputs.prev }})"
+          [ "$served" = "${{ steps.deploy.outputs.prev }}" ] || { echo "rollback tidak mendarat"; exit 1; }
 
-          # Yang dibandingkan adalah alokasi traffic, bukan latestReadyRevisionName — nama itu
-          # bisa tertinggal dari revisi yang benar-benar melayani request.
-          be_serving=$(tools/deploy/cloudrun.sh serving "$BE_SERVICE")
-          fe_serving=$(tools/deploy/cloudrun.sh serving "$FE_SERVICE")
-          echo "$BE_SERVICE=$be_serving  $FE_SERVICE=$fe_serving"
-          [ "$be_serving" = "${{ steps.prev.outputs.be_rev }}=100" ] || {
-            echo "rollback backend tidak menempatkan traffic di revisi sebelumnya"; exit 1; }
-          [ "$fe_serving" = "${{ steps.prev.outputs.fe_rev }}=100" ] || {
-            echo "rollback frontend tidak menempatkan traffic di revisi sebelumnya"; exit 1; }
-
-          health=$(curl -fsS --max-time 60 "$BE/api/health")
+          health=$(curl -fsS --max-time 60 "$DOMAIN/api/health")
           echo "health pasca-rollback => $health"
           echo "$health" | jq -e '.status=="ok" and .db=="ok"' > /dev/null
-          curl -fsS --max-time 60 "$FE/api/certificates" | jq -e 'type=="array" and length>0' > /dev/null
-          echo "Rollback terverifikasi: traffic 100% pada revisi siap sebelumnya dan keduanya menjawab benar."
+          curl -fsS --max-time 60 "$DOMAIN/api/certificates" | jq -e 'type=="array" and length>0' > /dev/null
+          echo "Rollback terverifikasi: commit sebelumnya melayani dan menjawab benar."
