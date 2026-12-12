@@ -13,8 +13,10 @@
 > ```
 >
 > **Sisa dokumen di bawah ini adalah arsip era Cloud Run.** Isinya masih benar sebagai catatan
-> sejarah (alasan di balik gerbang CI, rollback berbasis traffic, `cloudrun.sh`), tetapi jangan
-> dipakai sebagai panduan operasi: langkah-langkah `gcloud`/WIF di dalamnya sudah tidak ada lagi.
+> sejarah (alasan di balik gerbang CI, rollback berbasis traffic), tetapi jangan
+> dipakai sebagai panduan operasi: langkah-langkah `gcloud`/WIF di dalamnya sudah tidak ada lagi,
+> dan `tools/deploy/cloudrun.sh` sudah dihapus 12 Des 2026 — setiap penyebutan nama itu di bawah
+> adalah rujukan sejarah, bukan berkas yang masih bisa dijalankan.
 > Bagian yang tetap berlaku hari ini: gerbang CI, proteksi `main`, dan larangan push langsung.
 
 **GitHub Actions adalah satu-satunya jalur deploy** ke Cloud Run untuk `portfolio-be` dan
