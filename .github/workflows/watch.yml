@@ -5,31 +5,20 @@ name: Watch
 # meninggalkan satu baris di riwayat run. Run merah adalah alarmnya; GitHub mengirim notifikasi
 # default untuk workflow terjadwal yang gagal, dan itu cukup untuk satu operator.
 #
-# Sengaja TIDAK ada `issues: write`. Membuat issue otomatis adalah keputusan pemilik repo
-# (TODO.md §6 butir 5) dan workflow ini berjalan tanpa ulasan manusia, jadi setiap issue yang
-# dihasilkannya adalah efek samping yang tidak bisa dibatalkan sebelum terjadi.
+# Sengaja TIDAK ada `issues: write`. Membuat issue otomatis adalah keputusan pemilik repo dan
+# workflow ini berjalan tanpa ulasan manusia, jadi setiap issue yang dihasilkannya adalah efek
+# samping yang tidak bisa dibatalkan sebelum terjadi.
 #
-# Kredensial cloud yang dipegang workflow ini hanya satu, dan hanya baca: identitas WIF
-# `github-watch@…` yang perannya `roles/run.viewer` di projek ini saja — tidak ada
-# `secretmanager.secretAccessor`, tidak ada write. Itu diperlukan karena satu pertanyaan tidak
-# bisa dijawab dari riwayat run GitHub: "traffic sekarang ada di revisi mana". Deploy hijau tidak
-# membuktikannya — run #16 (2026-10-04) adalah contohnya: `portfolio-be-00012-4zs` dibuat dan
-# sehat sementara 100% traffic masih di `00011-5z8`, dan smoke test tetap hijau karena yang
-# di-probe URL layanan, bukan revisi yang melayani. Yang itu hanya terlihat di `status.traffic`.
-# Perbandingan jujur: deploy.yml sudah memeriksa `cloudrun.sh serving` di dalam run-nya sendiri,
-# jadi ia melindunginya pada saat deploy. Yang Watch tambahkan adalah bukti bahwa itu MASIH benar
-# di hari ketika tidak ada satu pun deploy berjalan.
+# SEJAK 11 DES 2026 TIDAK ADA LAGI KREDENSIAL CLOUD DI SINI. Produksi pindah dari Cloud Run ke
+# VM OCI, dan semua yang diperlukan untuk menilai kesehatan situs bisa dijawab dari luar lewat
+# domain publik. Yang hilang karena itu, disebut terus terang: workflow ini tidak lagi bisa
+# melihat "revisi mana yang melayani traffic" atau "container mana yang restart". Pemeriksaan
+# commit yang benar-benar berjalan ada di deploy.yml (lewat `git rev-parse HEAD` di host), dan
+# itu hanya bisa dijalankan pada saat deploy karena butuh kunci SSH.
 #
-# Batas yang sengaja tidak dilewati: workflow terjadwal berjalan tanpa ulasan manusia, jadi
-# identitasnya harus tidak bisa mengubah apa pun. Kalau nanti butuh lebih (mis. membaca log atau
-# revisi di projek lain), itu keputusan pemilik repo, bukan default yang boleh diam-diam melebar.
-# Kegagalan membaca cloud dicatat KUNING, bukan MERAH — yang merah adalah produksinya, bukan
-# aksesorinya — dan KUNING berarti terbaca di rangkuman, tidak pernah senyap.
-#
-# Dua kredensial, dua nasib berbeda: GITHUB_TOKEN bawaan run (scope-nya persis `permissions:` di
-# atas, read-only, mati sendiri saat run selesai) yang dipasang runner sebagai GH_TOKEN — lihat
-# env di job — dan token akses cloud dari langkah WIF, yang umur maksimalnya satu jam dan tidak
-# ditulis ke mana-mana.
+# Konsekuensinya: satu-satunya WIF di repo ini lenyap bersama project GCP. Tidak ada token yang
+# ditukar, tidak ada `id-token: write`. Permukaan yang tersisa di sini adalah GITHUB_TOKEN milik
+# run, dengan scope persis `permissions:` di bawah dan mati sendiri saat run selesai.
 
 on:
   schedule:
@@ -39,29 +28,13 @@ on:
 permissions:
   contents: read
   actions: read # hanya untuk membaca riwayat run deploy.yml (cek drift)
-  id-token: write # hanya untuk menukarkan token WIF jadi identitas BACA di bawah (roles/run.viewer)
 
 concurrency:
   group: watch-production
   cancel-in-progress: false
 
 env:
-  PROJECT_ID: config-agentic-ubuntu
-  REGION: us-central1
-  WIF_PROVIDER: projects/486641216758/locations/global/workloadIdentityPools/github-pool/providers/github-provider
-  # Identitas read-only workflow ini. Binding WIF-nya `principalSet://…/attribute.repository/
-  # ArkanFzi/website-porto2`, jadi cuma repo ini yang bisa menukarnya, dan peran yang bisa
-  # dihasilkannya cuma run.viewer.
-  WATCH_SA: github-watch@config-agentic-ubuntu.iam.gserviceaccount.com
-  # Invarian yang dijaga langkah cloud-drift: kedua service HARUS berjalan di SA runtime
-  # least-privilege ini (F5). Kalau suatu hari ada yang deploy manual tanpa --service-account,
-  # field ini kembali ke default compute SA yang memegang roles/editor — dan itu harus kelihatan.
-  RUNTIME_SA: portfolio-runtime@config-agentic-ubuntu.iam.gserviceaccount.com
   DOMAIN: https://arkfazone-portofolio.elarisnoir.my.id
-  BE_URL: https://portfolio-be-486641216758.us-central1.run.app
-  FE_URL: https://portfolio-fe-486641216758.us-central1.run.app
-  BE_SERVICE: portfolio-be
-  FE_SERVICE: portfolio-fe
   BRANCH_LAYU_JAM: 168 # 7 hari
 
 jobs:
@@ -71,12 +44,8 @@ jobs:
     timeout-minutes: 20
     env:
       # Runner ubuntu-latest memasang `gh`, tapi menolak pakai kredensial bawaannya kalau
-      # GH_TOKEN belum di-set: `gh api` langsung keluar dengan pesan "set the GH_TOKEN
-      # environment variable" dan stderr itu yang membuat langkah drift menulis MERAH pada
-      # run pertama workflow ini di runner (2026-10-04 17:27 UTC). token di sini adalah
-      # GITHUB_TOKEN milik repo dengan scope persis seperti `permissions:` di atas — untuk
-      # GitHub tetap read-only. Kredensial cloud-nya terpisah, lewat langkah WIF di bawah,
-      # dan tidak bisa dipakai untuk menulis apa pun.
+      # GH_TOKEN belum di-set: `gh api` keluar dengan "set the GH_TOKEN environment variable"
+      # dan stderr itu yang membuat langkah drift menulis MERAH pada run pertama (2026-10-04).
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
@@ -85,58 +54,42 @@ jobs:
           # fetch-depth: 0 — cek drift butuh riwayat first-parent, dan .git repo ini 8 MB.
           fetch-depth: 0
 
-      # continue-on-error: SENGAJA. Kalau identitas baca ini rusak (binding WIF tercabut, SA
-      # nonaktif, penerbitan token gagal), yang benar adalah KUNING "cloud tidak terbaca" di
-      # rangkuman, bukan run merah yang menyerupai produksi rusak. Langkah berikutnya tidak
-      # menutupi ini: setiap titik gagal menulis vonisnya sendiri-sendiri.
-      - name: Authenticate read-only ke Google Cloud via WIF
-        continue-on-error: true
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          workload_identity_provider: ${{ env.WIF_PROVIDER }}
-          service_account: ${{ env.WATCH_SA }}
-          token_format: access_token
-
       # Semua langkah di bawah menulis vonisnya ke /tmp/hasil.tsv dan TIDAK pernah exit 1 sendiri.
       # Itu sengaja: baris harian harus tetap tertulis walaupun sebuah probe merah. Yang membuat
       # run gagal adalah langkah terakhir, setelah rangkuman tercetak.
-      - name: Probe konten (domain publik + run.app)
+      - name: Probe konten (domain publik)
         run: |
-          # `set +e` bukan kosmetik. Reheksal lokal dengan server rusak (200 + `null` untuk
-          # /api/certificates) membuktikan bahwa di bawah `bash -e` langkah ini mati di probe
-          # kedua, dan baris hariannya hilang sebagian — yaitu kegagalan yang paling tidak
-          # kamu inginkan tepat saat produksi sedang rusak. Vonis ditulis eksplisit HIJAU/MERAH,
-          # jadi tidak ada yang perlu menghentikan script.
+          # `set +e` bukan kosmetik. Di bawah `bash -e` langkah ini mati pada probe kedua saat
+          # server rusak (200 + `null`), dan baris hariannya hilang sebagian — kegagalan yang
+          # paling tidak kamu inginkan tepat saat produksi sedang rusak. Vonis ditulis eksplisit.
           set +e
           echo "komponen|status|detail" > /tmp/hasil.tsv
 
           vonis() { echo "$1|$2|$3" >> /tmp/hasil.tsv; }
 
-          for target in "domain=$DOMAIN" "be-runapp=$BE_URL" "fe-runapp=$FE_URL"; do
-            label="${target%%=*}"; base="${target#*=}"
+          # Satu target saja sejak produksi pindah ke OCI: domain publik, yaitu jalur yang sama
+          # yang dipakai pengunjung (Cloudflare Tunnel -> container di VM). URL *.run.app sudah
+          # tidak ada, dan memprobe alamat internal tidak membuktikan apa pun bagi pembaca situs.
+          : > /tmp/h
+          t=$(curl -fsS --max-time 45 -o /tmp/h -w '%{time_total}' "$DOMAIN/api/health" 2>/dev/null)
+          if jq -e '.status=="ok" and .db=="ok"' /tmp/h > /dev/null 2>&1; then
+            vonis "health/domain" HIJAU "${t}s $(tr -d '\n' < /tmp/h)"
+          else
+            vonis "health/domain" MERAH "isi='$(head -c 120 /tmp/h | tr -d '\n')' time=${t:-koneksi-gagal}"
+          fi
 
-            : > /tmp/h
-            t=$(curl -fsS --max-time 45 -o /tmp/h -w '%{time_total}' "$base/api/health" 2>/dev/null)
-            if jq -e '.status=="ok" and .db=="ok"' /tmp/h > /dev/null 2>&1; then
-              vonis "health/$label" HIJAU "${t}s $(tr -d '\n' < /tmp/h)"
-            else
-              vonis "health/$label" MERAH "isi='$(head -c 120 /tmp/h | tr -d '\n')' time=${t:-koneksi-gagal}"
-            fi
+          : > /tmp/c
+          t=$(curl -fsS --max-time 45 -o /tmp/c -w '%{time_total}' "$DOMAIN/api/certificates" 2>/dev/null)
+          # Program jq ditulis utuh, tidak dirakit dari variabel: '$2' tanpa tanda kutip ganda
+          # membuat jq menerima potongan program saja dan kompilasinya gagal — gejalanya MERAH
+          # untuk respons yang sebenarnya sehat.
+          n=$(jq 'if type=="array" and length>0 and (.[0] | has("id") and has("title") and has("issuer") and has("date")) then length else null end' /tmp/c 2>/dev/null)
+          if [ "$n" != "null" ] && [ -n "$n" ]; then
+            vonis "certificates/domain" HIJAU "$n baris, ${t}s"
+          else
+            vonis "certificates/domain" MERAH "isi='$(head -c 120 /tmp/c | tr -d '\n')' time=${t:-koneksi-gagal}"
+          fi
 
-            : > /tmp/c
-            t=$(curl -fsS --max-time 45 -o /tmp/c -w '%{time_total}' "$base/api/certificates" 2>/dev/null)
-            # Program jq ditulis utuh, tidak dirakit dari variabel: '$2' tanpa tanda kutip ganda
-            # membuat jq menerima potongan program saja (sisanya jadi argumen terpisah) dan
-            # kompilasinya gagal — gejalanya MERAH untuk respons yang sebenarnya sehat.
-            n=$(jq 'if type=="array" and length>0 and (.[0] | has("id") and has("title") and has("issuer") and has("date")) then length else null end' /tmp/c 2>/dev/null)
-            if [ "$n" != "null" ] && [ -n "$n" ]; then
-              vonis "certificates/$label" HIJAU "$n baris, ${t}s"
-            else
-              vonis "certificates/$label" MERAH "isi='$(head -c 120 /tmp/c | tr -d '\n')' time=${t:-koneksi-gagal}"
-            fi
-          done
-
-          # experience di domain publik saja; bentuknya kontrak yang sama dengan certificates.
           : > /tmp/e
           curl -fsS --max-time 45 -o /tmp/e "$DOMAIN/api/experience" 2>/dev/null
           n=$(jq 'if type=="array" and length>0 and (.[0] | has("role") and has("company") and has("period")) then length else null end' /tmp/e 2>/dev/null)
@@ -156,9 +109,9 @@ jobs:
             vonis "halaman-utama/domain" MERAH "$bytes byte, time=${t:-koneksi-gagal}"
           fi
 
-          # /api/cv: magic byte + ukuran minimum. Daftar sertifikat di PDF itu kosong, dan itu hutang
-          # M11 yang tercatat di README; kalau assertion ini ikut menuntut isinya, workflow jadi merah
-          # permanen — yang mati bukan produksi, tapi nilai informasi jendela observasi.
+          # /api/cv: magic byte + ukuran minimum. Daftar sertifikat di PDF itu kosong, dan itu
+          # hutang M11 yang tercatat di README; kalau assertion ini ikut menuntut isinya, workflow
+          # jadi merah permanen — yang mati bukan produksi, tapi nilai informasi jendela observasi.
           : > /tmp/cv
           code=$(curl -sS --max-time 180 -o /tmp/cv -w '%{http_code}' "$DOMAIN/api/cv" 2>/dev/null)
           cb=$(wc -c < /tmp/cv)
@@ -235,82 +188,6 @@ jobs:
           else
             vonis drift HIJAU "run #${latest_no} hijau untuk ${expected:0:7}, tidak ada deploy lain di atasnya"
           fi
-          exit 0
-
-      - name: Drift cloud — siapa yang melayani traffic, dan di SA apa
-        run: |
-          [ -s /tmp/hasil.tsv ] || echo "komponen|status|detail" > /tmp/hasil.tsv
-          set +e
-          vonis() { echo "$1|$2|$3" >> /tmp/hasil.tsv; }
-          # Detail tidak boleh mengandung '|': kolom status dibaca `awk -F'|'` di langkah gerbang.
-          bersih() { printf '%s' "$1" | tr -d '\n' | tr '|' '/'; }
-
-          if ! command -v gcloud > /dev/null; then
-            vonis cloud-drift KUNING "gcloud tidak ada di runner — status.traffic tidak terbaca"
-            exit 0
-          fi
-
-          describe() {
-            gcloud run services describe "$1" --project "$PROJECT_ID" \
-              --platform managed --region "$REGION" \
-              --format='json(status.traffic,status.latestReadyRevisionName,status.latestCreatedRevisionName,spec.template.spec.serviceAccountName)' \
-              2>/tmp/cloud.err
-          }
-
-          # Menilai "satu target 100%, dan target itu revisi Ready terbaru". Mengisi variabel
-          # global untuk dipakai pesan vonis; mengembalikan 0 kalau sesuai.
-          cek() {
-            READY=$(printf '%s' "$1" | jq -r '.status.latestReadyRevisionName // empty')
-            CREATED=$(printf '%s' "$1" | jq -r '.status.latestCreatedRevisionName // empty')
-            ALLOC=$(printf '%s' "$1" | jq -r '[.status.traffic[]? | "\(.revisionName // .latestRevisionName)=\(.percent // 0)"] | join(" ")')
-            N=$(printf '%s\n' "$ALLOC" | tr ' ' '\n' | grep -c .)
-            SUM=$(printf '%s\n' "$ALLOC" | tr ' ' '\n' | awk -F= '{s+=$2} END{print s+0}')
-            SERVING=$(printf '%s\n' "$ALLOC" | tr ' ' '\n' | awk -F= '$2==100{print $1; exit}')
-            [ -n "$READY" ] && [ "$N" = "1" ] && [ "$SUM" = "100" ] && [ "$SERVING" = "$READY" ]
-          }
-
-          for svc in "$BE_SERVICE" "$FE_SERVICE"; do
-            js=$(describe "$svc")
-            rc=$?
-            if [ "$rc" -ne 0 ] || [ -z "$js" ]; then
-              vonis "cloud-drift/$svc" KUNING "gcloud describe gagal (rc=$rc): $(bersih "$(head -c 200 /tmp/cloud.err)")"
-              continue
-            fi
-            if ! printf '%s' "$js" | jq -e '.status' > /dev/null 2>&1; then
-              vonis "cloud-drift/$svc" KUNING "JSON tidak terbaca: $(bersih "$(printf '%s' "$js" | head -c 160)")"
-              continue
-            fi
-            echo "$svc: sa=$(printf '%s' "$js" | jq -r '.spec.template.spec.serviceAccountName // empty') traffic=$(printf '%s' "$js" | jq -r '[.status.traffic[]? | "\(.revisionName // .latestRevisionName)=\(.percent // 0)"] | join(" ")')"
-
-            # 1. Invarian F5: yang memproses request harus SA runtime least-privilege. Field ini
-            #    diam-diam kembali ke default compute SA kalau ada yang deploy manual tanpa
-            #    --service-account, dan default itu memegang roles/editor se-proyek.
-            sa=$(printf '%s' "$js" | jq -r '.spec.template.spec.serviceAccountName // empty')
-            if [ "$sa" = "$RUNTIME_SA" ]; then
-              vonis "cloud-sa/$svc" HIJAU "$sa"
-            else
-              vonis "cloud-sa/$svc" MERAH "berjalan di ${sa:-kosong (= default compute SA)}, diharapkan $RUNTIME_SA"
-            fi
-
-            # 2. Traffic. Baca ulang sekali sebelum menuduh: deploy yang sedang berjalan punya
-            #    jendela sempit di mana revisi baru sudah dibuat tapi traffic belum dipindah.
-            if cek "$js"; then
-              vonis "cloud-traffic/$svc" HIJAU "100% di $READY"
-            else
-              sleep 20
-              js2=$(describe "$svc")
-              if [ -n "$js2" ] && cek "$js2"; then
-                vonis "cloud-traffic/$svc" KUNING "berubah di tengah baca; sekarang 100% di $READY"
-              else
-                vonis "cloud-traffic/$svc" MERAH "alokasi='$ALLOC' ready=$READY created=$CREATED — bukan satu target 100% di revisi Ready terbaru"
-              fi
-            fi
-
-            # 3. Revisi terbaru yang belum Ready = deploy menggantung, traffic di revisi lama.
-            if [ -n "$CREATED" ] && [ "$CREATED" != "$READY" ]; then
-              vonis "cloud-revisi/$svc" KUNING "$CREATED belum Ready (ready=${READY:-kosong})"
-            fi
-          done
           exit 0
 
       - name: Tripwire kontrak API
