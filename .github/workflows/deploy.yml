@@ -122,6 +122,9 @@ jobs:
             echo "      2) simpan isi kunci privat sebagai secret repo bernama OCI_SSH_KEY."
             exit 1
           fi
+          # Runner selalu mulai dari home yang kosong: ~/.ssh belum ada, dan tanpa
+          # mkdir ini langkahnya mati sebelum menyentuh host (run 48946654326).
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
           umask 077
           printf '%s\n' "$OCI_SSH_KEY" > ~/.ssh/id_oci_deploy
           chmod 600 ~/.ssh/id_oci_deploy
