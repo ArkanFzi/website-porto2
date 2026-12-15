@@ -2,15 +2,23 @@
 
 > **Sejak 11 Des 2026 produksi berjalan di VM OCI, bukan Cloud Run.** Project GCP
 > `config-agentic-ubuntu` dihapus, jadi tidak ada lagi Artifact Registry, Cloud SQL, WIF, maupun
-> `gcloud run`. Yang menggantikannya: `deploy.yml` checkout commit di host lewat SSH lalu
-> membangun image di sana (`tools/deploy/oci-deploy.sh`, container di balik Cloudflare Tunnel),
-> dan `watch.yml` tidak lagi memegang kredensial cloud apa pun — semua vonisnya diambil dari
-> domain publik. Jalur baru itu bisa dijalankan tangan:
+> `gcloud run`. Sejak 15 Des 2026 image **dibangun di GitHub Actions** lalu di-push ke GHCR
+> (`ghcr.io/arkanfzi/website-porto2-be|fe:<sha>`). VM tidak lagi membangun image: dia hanya
+> menarik image commit yang diminta, menjalankan migrasi, lalu mengganti container di balik
+> Cloudflare Tunnel (`tools/deploy/oci-deploy.sh`). Rollback = deploy commit sebelumnya; image-nya
+> masih ada di cache Docker host dan di GHCR, jadi tanpa build ulang. `watch.yml` tidak lagi
+> memegang kredensial cloud apa pun — semua vonisnya diambil dari domain publik. Jalur baru itu
+> bisa dijalankan tangan:
 >
 > ```bash
 > ssh -i ~/.ssh/id_ed25519_oci ubuntu@213.35.96.242 \
->   'sudo -n -u arkan bash -s -- <sha-commit>' < tools/deploy/oci-deploy.sh
+>   'sudo -n /usr/local/sbin/website-porto2-deploy deploy <sha-commit>'
 > ```
+>
+> User SSH `ubuntu` hanya boleh menjalankan wrapper root
+> `/usr/local/sbin/website-porto2-deploy` (`deploy <sha>` atau `head`). Wrapper mengambil script
+> dari commit target (`git show <sha>:tools/deploy/oci-deploy.sh`) lalu menjalankannya sebagai
+> `arkan`, jadi kunci deploy tidak bisa menjalankan perintah bebas sebagai root/arkan.
 >
 > **Sisa dokumen di bawah ini adalah arsip era Cloud Run.** Isinya masih benar sebagai catatan
 > sejarah (alasan di balik gerbang CI, rollback berbasis traffic), tetapi jangan

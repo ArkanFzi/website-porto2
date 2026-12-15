@@ -2,32 +2,35 @@
 # Deploy portfolio ke VM OCI. Dijalankan DI DALAM host OCI sebagai user `arkan`
 # (anggota grup `docker`), bukan di runner.
 #
-#   ssh ubuntu@<host> 'sudo -n -u arkan bash -s -- <sha>' < tools/deploy/oci-deploy.sh
+#   ssh -i ~/.ssh/id_ed25519_oci ubuntu@213.35.96.242 \
+#     'sudo -n /usr/local/sbin/website-porto2-deploy deploy <sha>'
 #
-# Kenapa script terpisah, bukan semua langkah di YAML: jalur deploy yang sama bisa
-# dijalankan tangan dari laptop tanpa GitHub, dan yang diuji manual adalah yang
-# dijalankan CI. Satu definisi, dua pemanggil.
+# Sejak 15 Des 2026 image dibangun di GitHub Actions dan di-push ke GHCR
+# (`ghcr.io/arkanfzi/website-porto2-be|fe:<sha>`). Host TIDAK lagi membangun image:
+# dia hanya pull image untuk commit yang diminta, menjalankan migrasi, lalu mengganti
+# container. Ini menghilangkan build Next.js/Chromium dari VM 4 vCPU yang juga melayani
+# aplikasi lain, dan membuat deploy jauh lebih ringan.
 #
-# Kenapa bukan `docker pull`: tidak ada registry. Image dibangun di host ini dari
-# commit yang di-checkout, jadi `git checkout --detach <sha>` adalah "what you see
-# is what runs", dan build cache yang membuat deploy berikutnya cepat.
-#
-# Rollback TIDAK instan seperti Cloud Run (revisi lama masih tersimpan). Di sini
-# rollback = checkout commit sebelumnya lalu bangun ulang; dengan cache, layer
-# yang tidak berubah tidak dibangun ulang. Itu sebabnya pemanggil harus mencatat
-# commit yang sedang melayani sebelum deploy.
+# Rollback = panggil script ini dengan commit sebelumnya. Image commit itu masih ada di
+# cache Docker host (dan di GHCR), jadi tidak perlu build ulang; hanya pull + ganti
+# container. Script tetap melakukan `git checkout --detach <sha>` supaya `git rev-parse
+# HEAD` di host adalah jawaban jujur tentang commit yang melayani request.
 set -euo pipefail
 
 TARGET_SHA="${1:-}"
 REPO="${REPO:-/home/arkan/website-porto2}"
-COMPOSE=(docker compose -f docker-compose.prod.yml --env-file .env.prod)
+IMAGE_PREFIX="${IMAGE_PREFIX:-ghcr.io/arkanfzi/website-porto2}"
 APP_URL="${APP_URL:-http://127.0.0.1:3060}"
-IMAGES=(website-porto2-portfolio-be website-porto2-portfolio-fe)
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'GAGAL: %s\n' "$*" >&2; exit 1; }
 
 [ -n "$TARGET_SHA" ] || die "panggil dengan sha commit: oci-deploy.sh <sha>"
+[[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || die "sha tidak valid: $TARGET_SHA"
+export BE_IMAGE="${BE_IMAGE:-$IMAGE_PREFIX-be:$TARGET_SHA}"
+export FE_IMAGE="${FE_IMAGE:-$IMAGE_PREFIX-fe:$TARGET_SHA}"
+COMPOSE=(docker compose -f docker-compose.prod.yml --env-file .env.prod)
+
 cd "$REPO" || die "repo tidak ada di $REPO"
 
 # Commit yang sedang melayani, dicetak ke stdout supaya pemanggil bisa memakainya
@@ -35,6 +38,8 @@ cd "$REPO" || die "repo tidak ada di $REPO"
 PREV_SHA=$(git rev-parse HEAD)
 say "commit berjalan : $PREV_SHA"
 say "commit diminta  : $TARGET_SHA"
+say "image diminta   : $BE_IMAGE"
+say "                  $FE_IMAGE"
 
 # Perubahan pada file yang DILACAK akan hilang oleh checkout paksa di bawah.
 # Menolak lebih baik daripada menghapus pekerjaan orang tanpa suara.
@@ -57,11 +62,10 @@ git cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null \
 git checkout --quiet --force --detach "$TARGET_SHA"
 say "checkout       : $(git rev-parse --short HEAD) $(git log -1 --format=%s | cut -c1-60)"
 
-# Build. APP_COMMIT menimpa nilai di .env.prod (environment menang atas
-# --env-file) supaya /api/telemetry melaporkan SHA yang benar-benar dibangun.
-say "build image    : mulai"
-APP_COMMIT="$TARGET_SHA" "${COMPOSE[@]}" build portfolio-be portfolio-fe </dev/null
-say "build image    : selesai"
+# Pull image yang sudah dibangun CI. `compose pull` memakai BE_IMAGE/FE_IMAGE di atas.
+say "pull image     : mulai"
+"${COMPOSE[@]}" pull portfolio-be portfolio-fe </dev/null || die "pull image gagal — cek akses GHCR (package publik?) dan tag $TARGET_SHA"
+say "pull image     : selesai"
 
 # Migrasi dijalankan sebagai container sekali pakai dari image BARU, sebelum
 # portofolio-be diganti. AutoMigrate hanya aktif dengan flag -migrate (main.go),
@@ -80,7 +84,7 @@ docker rm -f portfolio-migrate >/dev/null 2>&1 || true
 say "migrasi skema  : selesai"
 
 say "ganti container: mulai"
-"${COMPOSE[@]}" up -d --remove-orphans portfolio-be portfolio-fe </dev/null
+"${COMPOSE[@]}" up -d --no-build --remove-orphans portfolio-be portfolio-fe </dev/null
 
 # Health check dari dalam host: membuktikan container hidup dan DB terhubung,
 # bukan sekadar "compose up tidak error".
@@ -92,6 +96,22 @@ for i in $(seq 1 30); do
   [ "$i" = "30" ] && die "health tidak pernah ok dalam 60 detik — lihat: docker logs portfolio-be"
   sleep 2
 done
+
+# Retensi image: host hanya perlu menyimpan image commit sekarang dan commit
+# sebelumnya (titik rollback). Image commit lama dihapus supaya disk tidak penuh;
+# semuanya tetap ada di GHCR kalau suatu saat perlu di-pull lagi.
+for svc in be fe; do
+  repo="$IMAGE_PREFIX-$svc"
+  while IFS= read -r tag; do
+    [ -n "$tag" ] || continue
+    if [ "$tag" = "$TARGET_SHA" ] || [ "$tag" = "$PREV_SHA" ] || [ "$tag" = "<none>" ]; then
+      continue
+    fi
+    docker image rm "$repo:$tag" >/dev/null 2>&1 || true
+  done < <(docker image ls "$repo" --format '{{.Tag}}')
+done
+# Image dangling (sisa build lama bernama `website-porto2-*:latest`) ikut dibersihkan.
+docker image prune -f >/dev/null 2>&1 || true
 
 say "selesai        : $TARGET_SHA melayani di $APP_URL"
 say "ROLLBACK_SHA=$PREV_SHA"
