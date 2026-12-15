@@ -30,6 +30,10 @@ RUN npm run build
 
 FROM base AS runner
 WORKDIR /app
+# Label ini menghubungkan package GHCR ke repo ini, sehingga GITHUB_TOKEN di
+# workflow deploy boleh menulis manifest-nya (tanpa label, package baru bisa
+# dianggap tidak terhubung dan push ditolak `denied`).
+LABEL org.opencontainers.image.source="https://github.com/ArkanFzi/website-porto2"
 ENV NODE_ENV production
 ENV NEXT_TELEMETRY_DISABLED 1
 

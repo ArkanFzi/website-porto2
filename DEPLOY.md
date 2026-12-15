@@ -3,7 +3,7 @@
 > **Sejak 11 Des 2026 produksi berjalan di VM OCI, bukan Cloud Run.** Project GCP
 > `config-agentic-ubuntu` dihapus, jadi tidak ada lagi Artifact Registry, Cloud SQL, WIF, maupun
 > `gcloud run`. Sejak 15 Des 2026 image **dibangun di GitHub Actions** lalu di-push ke GHCR
-> (`ghcr.io/arkanfzi/website-porto2-be|fe:<sha>`). VM tidak lagi membangun image: dia hanya
+> (`ghcr.io/arkanfzi/website-porto2-api|web:<sha>`). VM tidak lagi membangun image: dia hanya
 > menarik image commit yang diminta, menjalankan migrasi, lalu mengganti container di balik
 > Cloudflare Tunnel (`tools/deploy/oci-deploy.sh`). Rollback = deploy commit sebelumnya; image-nya
 > masih ada di cache Docker host dan di GHCR, jadi tanpa build ulang. `watch.yml` tidak lagi

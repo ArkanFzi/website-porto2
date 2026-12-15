@@ -27,8 +27,8 @@ die() { printf 'GAGAL: %s\n' "$*" >&2; exit 1; }
 
 [ -n "$TARGET_SHA" ] || die "panggil dengan sha commit: oci-deploy.sh <sha>"
 [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || die "sha tidak valid: $TARGET_SHA"
-export BE_IMAGE="${BE_IMAGE:-$IMAGE_PREFIX-be:$TARGET_SHA}"
-export FE_IMAGE="${FE_IMAGE:-$IMAGE_PREFIX-fe:$TARGET_SHA}"
+export BE_IMAGE="${BE_IMAGE:-$IMAGE_PREFIX-api:$TARGET_SHA}"
+export FE_IMAGE="${FE_IMAGE:-$IMAGE_PREFIX-web:$TARGET_SHA}"
 COMPOSE=(docker compose -f docker-compose.prod.yml --env-file .env.prod)
 
 cd "$REPO" || die "repo tidak ada di $REPO"
@@ -100,7 +100,7 @@ done
 # Retensi image: host hanya perlu menyimpan image commit sekarang dan commit
 # sebelumnya (titik rollback). Image commit lama dihapus supaya disk tidak penuh;
 # semuanya tetap ada di GHCR kalau suatu saat perlu di-pull lagi.
-for svc in be fe; do
+for svc in api web; do
   repo="$IMAGE_PREFIX-$svc"
   while IFS= read -r tag; do
     [ -n "$tag" ] || continue
