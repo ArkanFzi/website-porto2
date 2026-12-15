@@ -21,6 +21,10 @@ RUN CGO_ENABLED=0 GOOS=linux go build -o main .
 
 FROM alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6
 WORKDIR /app
+# Label ini menghubungkan package GHCR ke repo ini, sehingga GITHUB_TOKEN di
+# workflow deploy boleh menulis manifest-nya (tanpa label, package baru bisa
+# dianggap tidak terhubung dan push ditolak `denied`).
+LABEL org.opencontainers.image.source="https://github.com/ArkanFzi/website-porto2"
 
 # Install tzdata so Postgres driver can resolve TimeZone=Asia/Jakarta
 RUN apk add --no-cache tzdata

@@ -148,14 +148,14 @@ jobs:
           IMAGE_PREFIX="ghcr.io/arkanfzi/website-porto2"
           SHA="${{ github.sha }}"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker build -t "$IMAGE_PREFIX-fe:$SHA" \
+          docker build -t "$IMAGE_PREFIX-web:$SHA" \
             --build-arg BACKEND_URL=http://portfolio-be:8080 \
             --build-arg APP_COMMIT="$SHA" \
             nextjs-frontend
-          docker build -t "$IMAGE_PREFIX-be:$SHA" go-backend
-          docker push "$IMAGE_PREFIX-fe:$SHA"
-          docker push "$IMAGE_PREFIX-be:$SHA"
-          echo "image ter-push: $IMAGE_PREFIX-fe:$SHA dan $IMAGE_PREFIX-be:$SHA"
+          docker build -t "$IMAGE_PREFIX-api:$SHA" go-backend
+          docker push "$IMAGE_PREFIX-web:$SHA"
+          docker push "$IMAGE_PREFIX-api:$SHA"
+          echo "image ter-push: $IMAGE_PREFIX-web:$SHA dan $IMAGE_PREFIX-api:$SHA"
 
       - name: Pastikan package GHCR bisa di-pull anonim
         # VM tidak memegang kredensial registry, jadi package harus publik sebelum
@@ -165,7 +165,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for name in website-porto2-fe website-porto2-be; do
+          for name in website-porto2-web website-porto2-api; do
             gh api --method PATCH "/user/packages/container/$name/visibility" \
               -f visibility=public --silent 2>/dev/null || true
             tok=$(curl -fsS "https://ghcr.io/token?scope=repository:arkanfzi/$name:pull" \
