@@ -31,6 +31,9 @@ permissions:
   # Dibaca oleh gerbang CI di bawah: tanpa ini `permissions:` yang eksplisit
   # membuat scope actions jadi `none` dan API run-list menolak token workflow.
   actions: read
+  # Dipakai untuk push image ke GHCR. Image dibangun di runner GitHub, bukan di VM;
+  # VM hanya pull lalu mengganti container (lihat tools/deploy/oci-deploy.sh).
+  packages: write
 
 env:
   # Dijalankan sebagai `ubuntu` (satu-satunya akun login di image OCI), lalu script
@@ -135,16 +138,62 @@ jobs:
           ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
               -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" 'echo "ssh ok: $(hostname)"'
 
+      - name: Build dan push image ke GHCR
+        # Build pindah dari VM produksi ke runner GitHub (4 vCPU/16 GB, bersih).
+        # Tag memakai full SHA supaya image yang dites di CI = image yang ditarik VM.
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          IMAGE_PREFIX="ghcr.io/arkanfzi/website-porto2"
+          SHA="${{ github.sha }}"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker build -t "$IMAGE_PREFIX-fe:$SHA" \
+            --build-arg BACKEND_URL=http://portfolio-be:8080 \
+            --build-arg APP_COMMIT="$SHA" \
+            nextjs-frontend
+          docker build -t "$IMAGE_PREFIX-be:$SHA" go-backend
+          docker push "$IMAGE_PREFIX-fe:$SHA"
+          docker push "$IMAGE_PREFIX-be:$SHA"
+          echo "image ter-push: $IMAGE_PREFIX-fe:$SHA dan $IMAGE_PREFIX-be:$SHA"
+
+      - name: Pastikan package GHCR bisa di-pull anonim
+        # VM tidak memegang kredensial registry, jadi package harus publik sebelum
+        # deploy mencoba pull. Langkah ini mencoba membukanya, lalu membuktikan pull
+        # anonim benar-benar bisa (token tanpa login). Gagal di sini = host tidak disentuh.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for name in website-porto2-fe website-porto2-be; do
+            gh api --method PATCH "/user/packages/container/$name/visibility" \
+              -f visibility=public --silent 2>/dev/null || true
+            tok=$(curl -fsS "https://ghcr.io/token?scope=repository:arkanfzi/$name:pull" \
+              | jq -r '.token // empty')
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $tok" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/arkanfzi/$name/manifests/${{ github.sha }}")
+            if [ "$code" = "200" ]; then
+              echo "$name => bisa di-pull anonim"
+            else
+              echo "::error::$name tidak bisa di-pull anonim (HTTP $code). Buka tab Packages repo, set visibility package ke Public, lalu rerun deploy."
+              exit 1
+            fi
+          done
+
       - name: Deploy ke OCI
         id: deploy
-        # Script yang sama yang bisa dijalankan tangan dari laptop, dikirim lewat stdin
-        # supaya yang diuji manual dan yang dijalankan CI tidak bisa berbeda.
+        # Wrapper root di host mengambil script dari commit target (`git show`), lalu
+        # menjalankannya sebagai arkan. User SSH `ubuntu` hanya boleh memanggil wrapper
+        # ini, bukan menjalankan perintah bebas sebagai root/arkan.
         run: |
           set -o pipefail
           ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
               -o ConnectTimeout=20 -o ServerAliveInterval=15 \
-              "$OCI_USER@$OCI_HOST" "sudo -n -u arkan bash -s -- ${{ github.sha }}" \
-              < tools/deploy/oci-deploy.sh | tee /tmp/deploy.log
+              "$OCI_USER@$OCI_HOST" \
+              "sudo -n /usr/local/sbin/website-porto2-deploy deploy ${{ github.sha }}" \
+              | tee /tmp/deploy.log
 
           prev=$(sed -n 's/^ROLLBACK_SHA=//p' /tmp/deploy.log | tail -1)
           echo "prev=$prev" >> "$GITHUB_OUTPUT"
@@ -155,12 +204,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 0. Host benar-benar menjalankan commit yang diminta. Ini pengganti cek
-          #    "revisi mana yang melayani traffic" dari era Cloud Run, dan satu-satunya
-          #    jawaban yang jujur: tidak ada registry yang bisa dibaca dari luar.
+          # 0. Host benar-benar menjalankan commit yang diminta. `git rev-parse HEAD`
+          #    di host tetap jawaban yang jujur tentang commit yang melayani, meskipun
+          #    image-nya sekarang datang dari GHCR (tag = full SHA).
           served=$(ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" \
-            "sudo -n -u arkan git -C /home/arkan/website-porto2 rev-parse HEAD")
+            "sudo -n /usr/local/sbin/website-porto2-deploy head")
           echo "commit di host: $served (diminta: ${{ github.sha }})"
           [ "$served" = "${{ github.sha }}" ] || { echo "host tidak di commit yang diminta"; exit 1; }
 
@@ -204,10 +253,10 @@ jobs:
 
           echo "Verifikasi lulus: host melayani ${{ github.sha }} dengan isi yang benar."
 
-      # Rollback = deploy commit sebelumnya lewat script yang sama. Bukan `docker tag`
-      # balik ke image lama: checkout ulang membuat `git rev-parse HEAD` di host tetap
-      # jujur tentang apa yang melayani, dan cache build membuatnya tidak semahal build
-      # pertama. Dilewati kalau sha-nya sama (re-deploy commit yang sama).
+      # Rollback = deploy commit sebelumnya lewat wrapper yang sama. Image commit
+      # sebelumnya masih ada di cache Docker host (dan di GHCR), jadi tidak ada build
+      # ulang; `git rev-parse HEAD` di host tetap jujur tentang apa yang melayani.
+      # Dilewati kalau sha-nya sama (re-deploy commit yang sama).
       - name: Rollback ke commit sebelumnya
         if: >-
           failure() && steps.deploy.outcome == 'success' &&
@@ -217,8 +266,8 @@ jobs:
           echo "Verifikasi gagal; kembali ke ${{ steps.deploy.outputs.prev }}"
           ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
               -o ConnectTimeout=20 -o ServerAliveInterval=15 \
-              "$OCI_USER@$OCI_HOST" "sudo -n -u arkan bash -s -- ${{ steps.deploy.outputs.prev }}" \
-              < tools/deploy/oci-deploy.sh
+              "$OCI_USER@$OCI_HOST" \
+              "sudo -n /usr/local/sbin/website-porto2-deploy deploy ${{ steps.deploy.outputs.prev }}"
 
       - name: Verifikasi pasca-rollback
         if: always() && steps.rollback.outcome == 'success'
@@ -226,7 +275,7 @@ jobs:
           set -euo pipefail
           served=$(ssh -i ~/.ssh/id_oci_deploy -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=20 "$OCI_USER@$OCI_HOST" \
-            "sudo -n -u arkan git -C /home/arkan/website-porto2 rev-parse HEAD")
+            "sudo -n /usr/local/sbin/website-porto2-deploy head")
           echo "commit di host: $served (diharapkan ${{ steps.deploy.outputs.prev }})"
           [ "$served" = "${{ steps.deploy.outputs.prev }}" ] || { echo "rollback tidak mendarat"; exit 1; }
 
